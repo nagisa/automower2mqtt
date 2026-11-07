@@ -42,6 +42,16 @@
                     default = { };
                     type = types.listOf types.str;
                 };
+                appKeyFile = mkOption {
+                    description = ''A file with the Husqvarna application key, passed in as AUTOMOWER_APP_KEY.'';
+                    type = types.nullOr (types.pathWith { inStore = false; absolute = true; });
+                    default = null;
+                };
+                appSecretFile = mkOption {
+                    description = ''A file with the Husqvarna application secret, passed in as AUTOMOWER_APP_SECRET.'';
+                    type = types.nullOr (types.pathWith { inStore = false; absolute = true; });
+                    default = null;
+                };
                 logFilter = mkOption {
                     description = ''Logging filter for thermia2mqtt service'';
                     type = types.str;
@@ -62,8 +72,19 @@
                     serviceConfig = {
                         Restart = "always";
                         RestartSec = 5;
+                        LoadCredential =
+                            optional (cfg.appKeyFile != null) "app-key:${cfg.appKeyFile}"
+                            ++ optional (cfg.appSecretFile != null) "app-secret:${cfg.appSecretFile}";
                         ExecStart = utils.escapeSystemdExecArgs ([
-                            "${cfg.package}/bin/automower2mqtt"
+                            (pkgs.writeShellScript "automower2mqtt-start" ''
+                                ${optionalString (cfg.appKeyFile != null) ''
+                                    export AUTOMOWER_APP_KEY="$(< "$CREDENTIALS_DIRECTORY/app-key")"
+                                ''}
+                                ${optionalString (cfg.appSecretFile != null) ''
+                                    export AUTOMOWER_APP_SECRET="$(< "$CREDENTIALS_DIRECTORY/app-secret")"
+                                ''}
+                                exec ${cfg.package}/bin/automower2mqtt "$@"
+                            '')
                         ] ++ cfg.flags);
                     };
                 };
