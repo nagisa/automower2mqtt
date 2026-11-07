@@ -588,12 +588,23 @@ impl PropertyTask {
                 } => self.expire_target().await,
             };
             if let Err(error) = result {
-                tracing::error!(
-                    error = %Chain(&error),
-                    node_id = %self.node_id,
-                    prop_id = %self.prop_id,
-                    "error in Homie property task"
-                );
+                // Commands are still attempted for a mower believed to be disconnected, and are
+                // expected to be refused. The API logged the first one that found out.
+                if matches!(&error, Error::Api(error) if error.is_no_mower_connection()) {
+                    tracing::debug!(
+                        error = %Chain(&error),
+                        node_id = %self.node_id,
+                        prop_id = %self.prop_id,
+                        "command refused: the mower is not connected"
+                    );
+                } else {
+                    tracing::error!(
+                        error = %Chain(&error),
+                        node_id = %self.node_id,
+                        prop_id = %self.prop_id,
+                        "error in Homie property task"
+                    );
+                }
             }
         }
         tracing::debug!(node_id = %self.node_id, prop_id = %self.prop_id, "stopped Homie property task");

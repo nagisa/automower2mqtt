@@ -16,6 +16,14 @@ const POLL_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// more often than this.
 const MIN_REQUESTED_MOWER_READ_GAP: Duration = Duration::from_secs(30);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+/// The API requests of the last this long count against the budget.
+const BUDGET_WINDOW: Duration = Duration::from_secs(3 * 60 * 60);
+/// The API requests that each mower gets within `BUDGET_WINDOW`: twice what its periodic reads
+/// make, a read of the mower and one of its work areas per poll.
+const BUDGET_PER_MOWER: usize =
+    2 * 2 * (BUDGET_WINDOW.as_secs() / POLL_INTERVAL.as_secs()) as usize;
+/// Once over the budget, the periodic reads still go through, and one other request this often.
+const OVER_BUDGET_GAP: Duration = Duration::from_secs(60);
 /// Delays between the successive reads while somebody is waiting for a change to show up. Once these run out, the regular poll interval applies again.
 const WAIT_POLL_DELAYS: [Duration; 5] = [
     Duration::from_secs(2),
@@ -47,6 +55,59 @@ impl Scope {
     }
 }
 
+/// What an API request is for, as far as the budget is concerned.
+#[derive(Clone, Copy, PartialEq)]
+enum Traffic {
+    /// The periodic reads, and the initial ones. These always go through.
+    Poll,
+    /// Everything else: commands, and the reads that events and commands ask for.
+    Other,
+}
+
+/// Keeps a misbehaving controller, or a bug, from flooding the API.
+#[derive(Default)]
+struct Budget {
+    /// When each request of the last `BUDGET_WINDOW` was made.
+    recent: std::collections::VecDeque<tokio::time::Instant>,
+    last_other: Option<tokio::time::Instant>,
+    over: bool,
+}
+
+impl Budget {
+    /// Count the request in, or refuse it.
+    fn admit(&mut self, traffic: Traffic, mower_count: usize, request: &str) -> Result<(), Error> {
+        let now = tokio::time::Instant::now();
+        while self
+            .recent
+            .front()
+            .is_some_and(|made| now.duration_since(*made) >= BUDGET_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        let limit = BUDGET_PER_MOWER * mower_count.max(1);
+        let over = self.recent.len() >= limit;
+        if over != self.over {
+            self.over = over;
+            match over {
+                true => tracing::error!(limit, "too many API requests lately; will throttle"),
+                false => tracing::info!("API requests are within the budget again"),
+            }
+        }
+        if traffic == Traffic::Other {
+            if over
+                && self
+                    .last_other
+                    .is_some_and(|last| now.duration_since(last) < OVER_BUDGET_GAP)
+            {
+                return Err(Error::OverBudget(request.to_owned()));
+            }
+            self.last_other = Some(now);
+        }
+        self.recent.push_back(now);
+        Ok(())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
     #[error("could not get an access token")]
@@ -63,6 +124,33 @@ pub(crate) enum Error {
     ReadWriteResponse(#[source] reqwest::Error, String),
     #[error("an error in websocket")]
     Websocket(#[source] tungstenite::Error),
+    #[error("not making the `{0}` API request: too many requests lately")]
+    OverBudget(String),
+}
+
+impl Error {
+    /// The API does not know the resource.
+    pub(crate) fn is_not_found(&self) -> bool {
+        matches!(self, Error::Rejected(_, status, _) if *status == reqwest::StatusCode::NOT_FOUND)
+    }
+
+    /// The API says that the cloud service has no connection to the mower.
+    pub(crate) fn is_no_mower_connection(&self) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Errors {
+            errors: Vec<ErrorItem>,
+        }
+        #[derive(serde::Deserialize)]
+        struct ErrorItem {
+            code: String,
+        }
+        let Error::Rejected(_, _, body) = self else {
+            return false;
+        };
+        self.is_not_found()
+            && serde_json::from_str::<Errors>(body)
+                .is_ok_and(|e| e.errors.iter().any(|e| e.code == "no.mower.connection"))
+    }
 }
 
 struct Token {
@@ -77,6 +165,7 @@ pub(crate) struct Client {
     token: Mutex<Token>,
     mowers: Mutex<std::collections::BTreeMap<String, Arc<Mower>>>,
     initialized: watch::Sender<bool>,
+    budget: std::sync::Mutex<Budget>,
 }
 
 impl Client {
@@ -92,6 +181,7 @@ impl Client {
             }),
             mowers: Mutex::new(std::collections::BTreeMap::new()),
             initialized,
+            budget: Default::default(),
         }
     }
 
@@ -121,14 +211,14 @@ impl Client {
 
     async fn load_mowers(&self) -> Result<(), Error> {
         let response = self
-            .get::<schemas::automower::JsonApiDataListDocument>("/mowers")
+            .get::<schemas::automower::JsonApiDataListDocument>("/mowers", Traffic::Poll)
             .await?;
         for datum in response.data {
             if datum.r#type != "mower" {
                 continue;
             }
             let mower = Arc::new(Mower::new(datum.id, datum.attributes));
-            if let Err(error) = self.refresh(&mower, Scope::ALL).await {
+            if let Err(error) = self.refresh(&mower, Scope::ALL, Traffic::Poll).await {
                 tracing::warn!(%error, mower_id=%mower.id(), "could not load the mower data; keeping what the summary has");
             }
             self.mowers
@@ -256,9 +346,20 @@ impl Client {
             if quick.is_some_and(|quick| quick <= now) {
                 scope = scope.union(mower.waiters_scope());
             }
-            let result = tokio::time::timeout(REFRESH_TIMEOUT, self.refresh(&mower, scope)).await;
+            let traffic = match periodic_due {
+                true => Traffic::Poll,
+                false => Traffic::Other,
+            };
+            let result =
+                tokio::time::timeout(REFRESH_TIMEOUT, self.refresh(&mower, scope, traffic)).await;
             match result {
                 Ok(Ok(_)) => {}
+                Ok(Err(error))
+                    if error.is_no_mower_connection()
+                        && !mower.snapshot().await.metadata.connected =>
+                {
+                    tracing::info!(%error, mower_id=%mower.id(), "could not refresh the data of a disconnected mower")
+                }
                 Ok(Err(error)) => {
                     tracing::warn!(%error, mower_id=%mower.id(), "could not refresh the mower data")
                 }
@@ -288,12 +389,15 @@ impl Client {
         command: &str,
         body: Option<serde_json::Value>,
     ) -> Result<(), Error> {
-        self.write(
-            reqwest::Method::POST,
-            &format!("/mowers/{mower_id}/{command}"),
-            body,
-        )
-        .await
+        let result = self
+            .write(
+                reqwest::Method::POST,
+                Traffic::Other,
+                &format!("/mowers/{mower_id}/{command}"),
+                body,
+            )
+            .await;
+        self.note_write_result(mower_id, result).await
     }
 
     pub(crate) async fn patch_mower(
@@ -302,12 +406,45 @@ impl Client {
         path: &str,
         body: serde_json::Value,
     ) -> Result<(), Error> {
-        self.write(
-            reqwest::Method::PATCH,
-            &format!("/mowers/{mower_id}/{path}"),
-            Some(body),
-        )
-        .await
+        let result = self
+            .write(
+                reqwest::Method::PATCH,
+                Traffic::Other,
+                &format!("/mowers/{mower_id}/{path}"),
+                Some(body),
+            )
+            .await;
+        self.note_write_result(mower_id, result).await
+    }
+
+    /// A write the API refused for the lack of a mower connection means that the mower is not
+    /// connected, whatever the last read said, and a write it took means that the mower is. The
+    /// next read has the final word.
+    async fn note_write_result(
+        &self,
+        mower_id: &str,
+        result: Result<(), Error>,
+    ) -> Result<(), Error> {
+        let connected = match &result {
+            Ok(()) => true,
+            Err(error) if error.is_no_mower_connection() => false,
+            Err(_) => return result,
+        };
+        let mower = self.mowers.lock().await.get(mower_id).cloned();
+        if let Some(mower) = mower
+            && mower.set_connected(connected).await
+        {
+            match &result {
+                // The first command to find out is a lost command. The ones after it are expected.
+                Err(error) => {
+                    tracing::error!(%error, %mower_id, "command refused: the mower is not connected")
+                }
+                Ok(()) => {
+                    tracing::info!(%mower_id, "the API took a command for the mower; it is connected")
+                }
+            }
+        }
+        result
     }
 
     pub(crate) async fn token(&self) -> Result<Arc<str>, Error> {
@@ -345,10 +482,20 @@ impl Client {
         Ok(Arc::clone(&token.value))
     }
 
-    pub(crate) async fn get<T>(&self, uri: &str) -> Result<T, Error>
+    /// Count the request against the budget, or refuse it.
+    async fn admit(&self, traffic: Traffic, request: impl FnOnce() -> String) -> Result<(), Error> {
+        let mower_count = self.mowers.lock().await.len();
+        self.budget
+            .lock()
+            .unwrap()
+            .admit(traffic, mower_count, &request())
+    }
+
+    async fn get<T>(&self, uri: &str, traffic: Traffic) -> Result<T, Error>
     where
         T: serde::de::DeserializeOwned,
     {
+        self.admit(traffic, || format!("GET {uri}")).await?;
         let token = self.token().await?;
         tracing::debug!(%uri, method = "GET");
         let response = self
@@ -367,7 +514,6 @@ impl Client {
                 .text()
                 .await
                 .map_err(|error| Error::ReadGetResponse(error, uri.to_owned()))?;
-            tracing::error!(?body, %uri, method = "GET");
             return Err(Error::Rejected(format!("GET {uri}"), status, body));
         }
         tracing::debug!(?response, %uri, method = "GET");
@@ -377,12 +523,14 @@ impl Client {
             .map_err(|error| Error::ReadGetResponse(error, uri.to_owned()))
     }
 
-    pub(crate) async fn write(
+    async fn write(
         &self,
         method: reqwest::Method,
+        traffic: Traffic,
         uri: &str,
         body: Option<serde_json::Value>,
     ) -> Result<(), Error> {
+        self.admit(traffic, || format!("{method} {uri}")).await?;
         let token = self.token().await?;
         let mut request = self
             .http
@@ -406,7 +554,6 @@ impl Client {
                 .text()
                 .await
                 .map_err(|error| Error::ReadWriteResponse(error, format!("{method} {uri}")))?;
-            tracing::error!(?body, %uri, %method);
             return Err(Error::Rejected(format!("{method} {uri}"), status, body));
         }
         let response = response
@@ -418,40 +565,63 @@ impl Client {
     }
 
     /// Read what is in `scope` from the API.
-    async fn refresh(&self, mower: &Mower, scope: Scope) -> Result<(), Error> {
+    async fn refresh(&self, mower: &Mower, scope: Scope, traffic: Traffic) -> Result<(), Error> {
         let (work_areas, mower_state) = futures::join!(
             async {
                 match scope.work_areas {
-                    true => self.refresh_work_areas(mower).await,
+                    true => self.refresh_work_areas(mower, traffic).await,
                     false => Ok(()),
                 }
             },
             async {
                 match scope.mower {
-                    true => self.refresh_mower(mower).await,
+                    true => self.refresh_mower(mower, traffic).await,
                     false => Ok(()),
                 }
             },
         );
+        // The API does not know the mower, e.g. because it was unenrolled. That is as good as
+        // disconnected. A mower that is merely shut down is still read fine and says so itself.
+        if mower_state
+            .as_ref()
+            .is_err_and(Error::is_no_mower_connection)
+            && mower.set_connected(false).await
+        {
+            tracing::warn!(mower_id = %mower.id(), "the API has no connection to the mower");
+        }
         work_areas.and(mower_state)
     }
 
     /// Read the current state of the mower, other than the work areas.
-    async fn refresh_mower(&self, mower: &Mower) -> Result<(), Error> {
+    async fn refresh_mower(&self, mower: &Mower, traffic: Traffic) -> Result<(), Error> {
         let uri = format!("/mowers/{}", mower.id());
         let document = self
-            .get::<schemas::automower::JsonApiDataDocument>(&uri)
+            .get::<schemas::automower::JsonApiDataDocument>(&uri, traffic)
             .await?;
         mower.replace_mower(document.data.attributes).await;
         Ok(())
     }
 
     /// Read all work areas of the mower with a single request and store them.
-    async fn refresh_work_areas(&self, mower: &Mower) -> Result<(), Error> {
+    async fn refresh_work_areas(&self, mower: &Mower, traffic: Traffic) -> Result<(), Error> {
         let uri = format!("/mowers/{}/workAreas", mower.id());
-        let document = self
-            .get::<schemas::automower::JsonApiDataListDocumentWorkAreas>(&uri)
-            .await?;
+        let document = match self
+            .get::<schemas::automower::JsonApiDataListDocumentWorkAreas>(&uri, traffic)
+            .await
+        {
+            Ok(document) => document,
+            Err(error) if error.is_not_found() => {
+                // The work areas are gone, but it could be the whole mower that is. The mower read
+                // tells, and is rate limited, unlike a repeated work area read.
+                mower.replace_work_areas(Vec::new()).await;
+                mower.request_refresh(Scope {
+                    mower: true,
+                    ..Scope::default()
+                });
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let work_areas = document
             .data
             .into_iter()
@@ -598,6 +768,19 @@ impl Mower {
         if changed {
             self.notify_changed();
         }
+    }
+
+    /// Record what the API said about the mower's connection to the cloud service. Returns
+    /// whether that was news.
+    async fn set_connected(&self, connected: bool) -> bool {
+        let changed = {
+            let mut data = self.data.lock().await;
+            replace(&mut data.metadata.connected, connected)
+        };
+        if changed {
+            self.notify_changed();
+        }
+        changed
     }
 
     pub(crate) async fn replace_work_areas(&self, work_areas: Vec<schemas::automower::WorkArea>) {
