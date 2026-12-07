@@ -88,6 +88,34 @@
                                 exec ${cfg.package}/bin/automower2mqtt "$@"
                             '')
                         ] ++ cfg.flags);
+                        DynamicUser = true;
+                        UMask = "0077";
+                        CapabilityBoundingSet = "";
+                        AmbientCapabilities = "";
+                        NoNewPrivileges = true;
+                        ProtectSystem = "strict";
+                        ProtectHome = true;
+                        PrivateTmp = true;
+                        PrivateDevices = true;
+                        PrivateUsers = true;
+                        ProtectHostname = true;
+                        ProtectClock = true;
+                        ProtectKernelTunables = true;
+                        ProtectKernelModules = true;
+                        ProtectKernelLogs = true;
+                        ProtectControlGroups = true;
+                        ProtectProc = "invisible";
+                        ProcSubset = "pid";
+                        RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
+                        RestrictNamespaces = true;
+                        RestrictRealtime = true;
+                        RestrictSUIDSGID = true;
+                        LockPersonality = true;
+                        MemoryDenyWriteExecute = true;
+                        RemoveIPC = true;
+                        SystemCallArchitectures = "native";
+                        SystemCallFilter = [ "@system-service" "~@privileged" "~@resources" ];
+                        SystemCallErrorNumber = "EPERM";
                     };
                 };
             };
